@@ -72,12 +72,16 @@ def test_accuracy_criteria_enforce_both_limits(dtype, record_property):
         assert_accuracy(actual, golden, record_property, "exceeds_maximum")
 
 
-@pytest.mark.parametrize("capacity", [4, 8])
-@pytest.mark.parametrize("heads", [4, 32])
+@pytest.mark.parametrize(
+    "capacity,heads,state_dtype",
+    [(span, h, torch.float32) for span in (4, 8) for h in (4, 32)] + [(6, 8, torch.bfloat16)],
+)
 @pytest.mark.parametrize("graph_mode", [False, True])
 @pytest.mark.skip_global_cleanup
 @torch.inference_mode()
-def test_request_records_recover_permuted_pages_and_sampler_rows(capacity, heads, graph_mode, record_property):
+def test_request_records_recover_permuted_pages_and_sampler_rows(
+    capacity, heads, state_dtype, graph_mode, record_property
+):
     """Recover permuted request rows while ignoring rejected records, also under graph replay."""
     if not torch.npu.is_available():
         pytest.skip("requires an Ascend NPU")
@@ -98,7 +102,7 @@ def test_request_records_recover_permuted_pages_and_sampler_rows(capacity, heads
     beta = raw_beta
     a_log = torch.randn(heads, device=device) * 0.1
     bias = torch.randn(heads * dim, device=device) * 0.1
-    state = torch.randn(pages, heads, dim, dim, device=device) * 0.05
+    state = (torch.randn(pages, heads, dim, dim, device=device) * 0.05).to(state_dtype)
     initial_state = state.clone()
     correction = torch.full((rows, heads, capacity, dim), float("nan"), device=device)
     kg = torch.full((rows, heads, capacity, 2 * dim), float("nan"), dtype=q.dtype, device=device)

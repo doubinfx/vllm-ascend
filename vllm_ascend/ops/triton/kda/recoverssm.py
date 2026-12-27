@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace, launch_kda_chunked_verify
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
@@ -70,6 +71,23 @@ def _kda_gate(
     return -A * softplus_gate
 
 
+def _pair_value_tiles(batch: int, heads: int, cores: int) -> bool:
+    # One program per head shares normalization and gates across both 64-row
+    # tiles. Keep the split grid when pairing leaves a short final wave.
+    programs = batch * heads
+    waves = triton.cdiv(programs, cores)
+    return programs >= 4 * cores or triton.cdiv(2 * programs, cores) == 2 * waves
+
+
+@triton.jit
+def _verify_value_tile(state, v, weighted_k, weighted_q, beta, kq, decay, normalized_k, ADVANCE: tl.constexpr):
+    correction = (v - tl.sum(state * weighted_k[None, :], axis=1)) * beta
+    out = tl.sum(state * weighted_q[None, :], axis=1) + correction * kq
+    if ADVANCE:
+        state = state * decay[None, :] + correction[:, None] * normalized_k[None, :]
+    return state, out, correction
+
+
 @triton.jit
 def _kda_recoverssm_verify_kernel(
     q_ptr,
@@ -115,6 +133,7 @@ def _kda_recoverssm_verify_kernel(
     decay_cache_ptr,
     normalized_key_cache_ptr,
     SPEC_QUERY_LEN: tl.constexpr = 0,
+    PAIR_TILES: tl.constexpr = False,
 ):
     # Advance a register-held checkpoint and record each token's compact
     # correction/key/gate; persistent checkpoint pages remain read-only.
@@ -155,6 +174,8 @@ def _kda_recoverssm_verify_kernel(
                 tl.zeros([BV], dtype=tl.float32),
                 mask=mask_v,
             )
+            if PAIR_TILES:
+                tl.store(out_ptr + (bos + token_offset) * stride_out_token + pid_h * V + BV + offs_v, 0.0)
         return
 
     state_ptrs = (
@@ -165,6 +186,10 @@ def _kda_recoverssm_verify_kernel(
         + offs_k[None, :] * stride_state_k
     )
     state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
+    if PAIR_TILES:
+        # A single 128 x 128 update exceeds the A2 UB budget. Two 64-row
+        # states can share the K-side vectors without a 128-row temporary.
+        state_hi = tl.load(state_ptrs + BV * stride_state_v).to(tl.float32)
     a_log = tl.load(A_log_ptr + pid_h).to(tl.float32)
     tl.static_assert(a_log.dtype == tl.float32)
     A = tl.exp(a_log)
@@ -210,9 +235,11 @@ def _kda_recoverssm_verify_kernel(
         weighted_k = normalized_k * decay
         weighted_q = q * decay
         tl.static_assert(raw_beta.dtype == tl.float32)
-        correction = (v - tl.sum(state * weighted_k[None, :], axis=1)) * tl.sigmoid(raw_beta)
-        out = tl.sum(state * weighted_q[None, :], axis=1) + correction * tl.sum(normalized_k * q)
-        state = state * decay[None, :] + correction[:, None] * normalized_k[None, :]
+        rate = tl.sigmoid(raw_beta)
+        kq = tl.sum(normalized_k * q)
+        state, out, correction = _verify_value_tile(
+            state, v, weighted_k, weighted_q, rate, kq, decay, normalized_k, True
+        )
         tl.store(
             out_ptr + token * stride_out_token + pid_h * V + offs_v,
             out,
@@ -230,6 +257,14 @@ def _kda_recoverssm_verify_kernel(
             correction,
             mask=mask_v,
         )
+        if PAIR_TILES:
+            hi = pid_h * V + BV + offs_v
+            v_hi = tl.load(v_ptr + token * stride_v_token + hi).to(tl.float32)
+            state_hi, out_hi, correction_hi = _verify_value_tile(
+                state_hi, v_hi, weighted_k, weighted_q, rate, kq, decay, normalized_k, True
+            )
+            tl.store(out_ptr + token * stride_out_token + hi, out_hi)
+            tl.store(correction_ptr + (BV + offs_v) * stride_correction_dim, correction_hi)
         if pid_v == 0:
             record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
             tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
@@ -275,8 +310,11 @@ def _kda_recoverssm_verify_kernel(
         weighted_k = normalized_k * decay
         weighted_q = q * decay
         tl.static_assert(raw_beta.dtype == tl.float32)
-        correction = (v - tl.sum(state * weighted_k[None, :], axis=1)) * tl.sigmoid(raw_beta)
-        out = tl.sum(state * weighted_q[None, :], axis=1) + correction * tl.sum(normalized_k * q)
+        rate = tl.sigmoid(raw_beta)
+        kq = tl.sum(normalized_k * q)
+        state, out, correction = _verify_value_tile(
+            state, v, weighted_k, weighted_q, rate, kq, decay, normalized_k, False
+        )
         tl.store(
             out_ptr + token * stride_out_token + pid_h * V + offs_v,
             out,
@@ -294,6 +332,14 @@ def _kda_recoverssm_verify_kernel(
             correction,
             mask=mask_v,
         )
+        if PAIR_TILES:
+            hi = pid_h * V + BV + offs_v
+            v_hi = tl.load(v_ptr + token * stride_v_token + hi).to(tl.float32)
+            state_hi, out_hi, correction_hi = _verify_value_tile(
+                state_hi, v_hi, weighted_k, weighted_q, rate, kq, decay, normalized_k, False
+            )
+            tl.store(out_ptr + token * stride_out_token + hi, out_hi)
+            tl.store(correction_ptr + (BV + offs_v) * stride_correction_dim, correction_hi)
         if pid_v == 0:
             record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
             tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
@@ -683,7 +729,19 @@ def kda_recoverssm_verify(
         large_v = min(triton.next_power_of_2(value_dim), RECOVERSSM_VALUE_TILE_LARGE)
         if batch * num_heads * triton.cdiv(value_dim, large_v) >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
             block_v = large_v
-    grid = (triton.cdiv(value_dim, block_v), num_heads, batch)
+    pair_tiles = False
+    if (
+        key_dim == value_dim == 128
+        and block_v == 64
+        and num_heads == 8
+        and spec_query_len == 6
+        and lower_bound is not None
+        and q.dtype == k.dtype == v.dtype == checkpoint_state.dtype == torch.bfloat16
+        and get_current_hardware_profile().supports(HardwareCapability.KDA_PAIRED_VERIFY)
+    ):
+        init_device_properties_triton()
+        pair_tiles = _pair_value_tiles(batch, num_heads, get_vectorcore_num())
+    grid = (1 if pair_tiles else triton.cdiv(value_dim, block_v), num_heads, batch)
     _kda_recoverssm_verify_kernel[grid](
         q,
         k,
@@ -726,6 +784,7 @@ def kda_recoverssm_verify(
         BV=block_v,
         USE_LOWER_BOUND=lower_bound is not None,
         SPEC_QUERY_LEN=spec_query_len,
+        PAIR_TILES=pair_tiles,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
         num_warps=4,

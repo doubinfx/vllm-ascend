@@ -183,3 +183,8 @@ def test_commit_launches_for_request_records(monkeypatch, verify_dtype, is_a5, a
             assert kwargs["batch"] == 2
         else:
             assert "batch" not in kwargs
+
+
+@pytest.mark.parametrize("batch, paired", [(1, False), (2, False), (4, True), (6, False), (8, True), (21, True)])
+def test_verify_tile_pairing_respects_vector_core_waves(batch, paired):
+    assert recoverssm._pair_value_tiles(batch, heads=8, cores=40) is paired
